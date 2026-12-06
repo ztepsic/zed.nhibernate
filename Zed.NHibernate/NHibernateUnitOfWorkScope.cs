@@ -1,5 +1,6 @@
 ﻿using NHibernate;
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Zed.Transaction;
@@ -47,7 +48,7 @@ namespace Zed.NHibernate {
         /// An indicator if transaction is active or not
         /// </summary>
         /// <returns></returns>
-        public bool IsTransactionActive => Transaction.IsActive;
+        public bool IsTransactionActive => Transaction?.IsActive ?? false;
 
         /// <summary>
         /// An indication if implicit transactions are enabled
@@ -58,6 +59,26 @@ namespace Zed.NHibernate {
         /// Gets an indication if implicit transactions are enabled
         /// </summary>
         public bool IsImplicitTransactionsEnabled => isImplicitTransactionsEnabled;
+
+        /// <summary>
+        /// Units of work that a nested scope has rolled back, by their session
+        /// </summary>
+        /// <remarks>
+        /// Every scope of one unit of work shares the current session, so the session carries the mark from
+        /// the nested scope that rolled back to the scope that owns the transaction. The table holds its keys
+        /// weakly, so a closed session leaves no entry behind.
+        /// </remarks>
+        private static readonly ConditionalWeakTable<ISession, object> rolledBackUnitsOfWork = new();
+
+        private static readonly object RolledBackMark = new();
+
+        /// <summary>
+        /// Gets an indication whether a nested scope has rolled back this unit of work
+        /// </summary>
+        protected bool IsRolledBackByNestedScope => rolledBackUnitsOfWork.TryGetValue(Session, out _);
+
+        private const string RolledBackByNestedScopeMessage =
+            "The unit of work can't be committed: a nested scope has rolled it back.";
 
         #endregion
 
@@ -80,7 +101,13 @@ namespace Zed.NHibernate {
         /// <summary>
         /// Begins/starts with transaction
         /// </summary>
+        /// <exception cref="InvalidOperationException">Thrown when this is a nested scope and another nested scope has rolled back the unit of work.</exception>
         public virtual void BeginTransaction() {
+            if (IsRolledBackByNestedScope) {
+                throw new InvalidOperationException(
+                    "A nested unit of work scope can't begin: another nested scope has rolled back the unit of work.");
+            }
+
             if (!(Transaction?.IsActive ?? false)) {
                 isTransactionCreated = true;
                 Session.BeginTransaction();
@@ -113,9 +140,15 @@ namespace Zed.NHibernate {
         /// <summary>
         /// Commits transaction
         /// </summary>
+        /// <exception cref="InvalidOperationException">Thrown when a nested scope has rolled back the unit of work. The unit of work stays rolled back.</exception>
         public virtual void Commit() {
             isScopeCompleted = true;
             if (isTransactionCreated) {
+                if (IsRolledBackByNestedScope) {
+                    Rollback();
+                    throw new InvalidOperationException(RolledBackByNestedScopeMessage);
+                }
+
                 Transaction.Commit();
 
                 if (isImplicitTransactionsEnabled) {
@@ -130,11 +163,17 @@ namespace Zed.NHibernate {
         /// </summary>
         /// <param name="cancellationToken">The cancellation instruction.</param>
         /// <returns>A task representing the asynchronous operation.</returns>
+        /// <exception cref="InvalidOperationException">Thrown when a nested scope has rolled back the unit of work. The unit of work stays rolled back.</exception>
         public virtual async Task CommitAsync(CancellationToken cancellationToken) {
             cancellationToken.ThrowIfCancellationRequested();
 
             isScopeCompleted = true;
             if (isTransactionCreated) {
+                if (IsRolledBackByNestedScope) {
+                    await RollbackAsync(cancellationToken).ConfigureAwait(false);
+                    throw new InvalidOperationException(RolledBackByNestedScopeMessage);
+                }
+
                 await Transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
                 if (isImplicitTransactionsEnabled) {
@@ -156,15 +195,25 @@ namespace Zed.NHibernate {
         /// <summary>
         /// Rollbacks transaction
         /// </summary>
+        /// <remarks>
+        /// In a nested scope this rolls back the whole unit of work at once, and the scope that owns the
+        /// transaction then can't commit it: its <see cref="Commit"/> throws.
+        /// </remarks>
         public virtual void Rollback() {
             isScopeCompleted = true;
-            if (isTransactionCreated) {
+            if (IsTransactionActive) {
                 Transaction.Rollback();
+            }
+
+            if (isTransactionCreated) {
+                rolledBackUnitsOfWork.Remove(Session);
 
                 if (isImplicitTransactionsEnabled) {
                     isScopeCompleted = false;
                     BeginTransaction();
                 }
+            } else {
+                rolledBackUnitsOfWork.AddOrUpdate(Session, RolledBackMark);
             }
         }
 
@@ -173,17 +222,27 @@ namespace Zed.NHibernate {
         /// </summary>
         /// <param name="cancellationToken">The cancellation instruction.</param>
         /// <returns>A task representing the asynchronous operation.</returns>
+        /// <remarks>
+        /// In a nested scope this rolls back the whole unit of work at once, and the scope that owns the
+        /// transaction then can't commit it: its <see cref="CommitAsync(CancellationToken)"/> throws.
+        /// </remarks>
         public virtual async Task RollbackAsync(CancellationToken cancellationToken) {
             cancellationToken.ThrowIfCancellationRequested();
 
             isScopeCompleted = true;
-            if (isTransactionCreated) {
+            if (IsTransactionActive) {
                 await Transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (isTransactionCreated) {
+                rolledBackUnitsOfWork.Remove(Session);
 
                 if (isImplicitTransactionsEnabled) {
                     isScopeCompleted = false;
                     await BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
                 }
+            } else {
+                rolledBackUnitsOfWork.AddOrUpdate(Session, RolledBackMark);
             }
         }
 
@@ -211,7 +270,9 @@ namespace Zed.NHibernate {
         protected virtual void Dispose(bool disposing) {
             if (disposing) {
 
-                if (!isScopeCompleted && (Transaction?.IsActive ?? false)) {
+                // Only the scope that owns the transaction rolls back on dispose. A nested scope disposed
+                // without Commit (a read-only scope, or one an exception left) leaves the decision to it.
+                if (!isScopeCompleted && isTransactionCreated && IsTransactionActive) {
                     Rollback();
                 }
 
@@ -230,7 +291,7 @@ namespace Zed.NHibernate {
 
         protected virtual async ValueTask DisposeAsync(bool disposing) {
             if (disposing) {
-                if (!isScopeCompleted && (Transaction?.IsActive ?? false)) {
+                if (!isScopeCompleted && isTransactionCreated && IsTransactionActive) {
                     await RollbackAsync();
                 }
 

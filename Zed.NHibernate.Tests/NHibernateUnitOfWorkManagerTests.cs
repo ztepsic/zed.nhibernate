@@ -60,24 +60,22 @@ namespace Zed.NHibernate.Tests {
 
 
         [Test]
-        public void Start_CreatesNHibernateUnitOfWorkAndBeginsWithTwoScopesOnOneTransaction_FirstScopeClosesSession() {
+        public void Start_NestedScopeRollbackThenRootCommit_CommitThrowsAndNothingIsPersisted() {
             // Arrange
-            Tag tag1 = Tag.CreateBaseTag("tag1");
-            Tag tag2 = Tag.CreateBaseTag("tag2");
             Tag result1;
             Tag result2;
+            var unitOfWork = new NHibernateUnitOfWorkManager(SessionFactory);
 
             // Act
-            var unitOfWork = new NHibernateUnitOfWorkManager(SessionFactory);
             using (var unitOfWorkRootScope = unitOfWork.Start()) {
-                Session.SaveOrUpdate(tag1);
+                Session.SaveOrUpdate(Tag.CreateBaseTag("tag1"));
 
                 using (var unitOfWorkScope = unitOfWork.Start()) {
-                    Session.SaveOrUpdate(tag2);
+                    Session.SaveOrUpdate(Tag.CreateBaseTag("tag2"));
                     unitOfWorkScope.Rollback();
                 }
 
-                unitOfWorkRootScope.Commit();
+                Assert.Throws<System.InvalidOperationException>(() => unitOfWorkRootScope.Commit());
             }
 
             using (var unitOfWorkRootScope = unitOfWork.Start()) {
@@ -85,35 +83,28 @@ namespace Zed.NHibernate.Tests {
                 result2 = Session.Get<Tag>(2);
             }
 
-
             // Assert
-            Assert.That(result1, Is.Not.Null);
-            Assert.That(result1, Is.EqualTo(tag1));
-
-            Assert.That(result2, Is.Not.Null);
-            Assert.That(result2, Is.EqualTo(tag2));
-
+            Assert.That(result1, Is.Null);
+            Assert.That(result2, Is.Null);
         }
 
         [Test]
-        public async Task StartAsync_CreatesNHibernateUnitOfWorkAndBeginsWithTwoScopesOnOneTransaction_FirstScopeClosesSession() {
+        public async Task StartAsync_NestedScopeRollbackThenRootCommit_CommitThrowsAndNothingIsPersisted() {
             // Arrange
-            Tag tag1 = Tag.CreateBaseTag("tag1");
-            Tag tag2 = Tag.CreateBaseTag("tag2");
             Tag result1;
             Tag result2;
+            var unitOfWork = new NHibernateUnitOfWorkManager(SessionFactory);
 
             // Act
-            var unitOfWork = new NHibernateUnitOfWorkManager(SessionFactory);
             using (var unitOfWorkRootScope = await unitOfWork.StartAsync()) {
-                Session.SaveOrUpdate(tag1);
+                Session.SaveOrUpdate(Tag.CreateBaseTag("tag1"));
 
                 using (var unitOfWorkScope = await unitOfWork.StartAsync()) {
-                    Session.SaveOrUpdate(tag2);
-                    unitOfWorkScope.Rollback();
+                    Session.SaveOrUpdate(Tag.CreateBaseTag("tag2"));
+                    await unitOfWorkScope.RollbackAsync();
                 }
 
-                unitOfWorkRootScope.Commit();
+                Assert.ThrowsAsync<System.InvalidOperationException>(() => unitOfWorkRootScope.CommitAsync());
             }
 
             using (var unitOfWorkRootScope = await unitOfWork.StartAsync()) {
@@ -121,13 +112,51 @@ namespace Zed.NHibernate.Tests {
                 result2 = Session.Get<Tag>(2);
             }
 
+            // Assert
+            Assert.That(result1, Is.Null);
+            Assert.That(result2, Is.Null);
+        }
+
+        [Test]
+        public void Start_NestedScopeAfterNestedRollback_Throws() {
+            // Arrange
+            var unitOfWork = new NHibernateUnitOfWorkManager(SessionFactory);
+            using var unitOfWorkRootScope = unitOfWork.Start();
+
+            using (var unitOfWorkScope = unitOfWork.Start()) {
+                unitOfWorkScope.Rollback();
+            }
+
+            // Act & Assert
+            Assert.Throws<System.InvalidOperationException>(() => unitOfWork.Start());
+        }
+
+        [Test]
+        public void Start_NestedScopeDisposedWithoutCommit_RootCommitPersistsAllChanges() {
+            // Arrange
+            Tag result1;
+            Tag result2;
+            var unitOfWork = new NHibernateUnitOfWorkManager(SessionFactory);
+
+            // Act
+            using (var unitOfWorkRootScope = unitOfWork.Start()) {
+                Session.SaveOrUpdate(Tag.CreateBaseTag("tag1"));
+
+                using (var unitOfWorkScope = unitOfWork.Start()) {
+                    Session.SaveOrUpdate(Tag.CreateBaseTag("tag2"));
+                }
+
+                unitOfWorkRootScope.Commit();
+            }
+
+            using (var unitOfWorkRootScope = unitOfWork.Start()) {
+                result1 = Session.Get<Tag>(1);
+                result2 = Session.Get<Tag>(2);
+            }
 
             // Assert
             Assert.That(result1, Is.Not.Null);
-            Assert.That(result1, Is.EqualTo(tag1));
-
             Assert.That(result2, Is.Not.Null);
-            Assert.That(result2, Is.EqualTo(tag2));
         }
 
         [Test]
