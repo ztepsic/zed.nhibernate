@@ -10,6 +10,9 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 env:
   DOTNET_VERSION: 10.x
   NUGET_DIR: ${{github.workspace}}/nuget
@@ -22,7 +25,7 @@ jobs:
       name: prod
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag }}
 

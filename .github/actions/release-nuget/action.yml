@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-action.json
 
 name: Release NuGet
-description: Release NuGet package
+description: Tag the built commit and create a GitHub Release with the NuGet packages and release notes
 
 inputs:
   nuget-dir:
@@ -11,61 +11,78 @@ inputs:
     description: "The full semantic version"
     required: true
   github-token:
-    description: "GitHub token"
+    description: "GitHub token with contents: write"
     required: true
   draft:
     description: "Create a draft release"
     required: false
-    default: false
+    default: "false"
 
 runs:
   using: "composite"
   steps:
-    # Download the NuGet package created in the previous job
+    # A rerun, or a push that doesn't move HEAD past the last tag, computes a version
+    # that is already released. Skip instead of failing on the existing tag.
+    # Needs a checkout with fetch-depth: 0, so the tags are present.
+    - name: Skip if already released
+      id: check
+      shell: bash
+      env:
+        VERSION: ${{inputs.full-sem-ver}}
+      run: |
+        if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+          echo "v$VERSION already exists, nothing to release."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    # Download the NuGet package created in the pack job
     - name: Download NuGet package
-      uses: actions/download-artifact@v4
+      if: steps.check.outputs.skip != 'true'
+      uses: actions/download-artifact@v8
       with:
         name: nuget
         path: ${{inputs.nuget-dir}}
 
-    # - name: Install GitReleaseManager
-    #   uses: gittools/actions/gitreleasemanager/setup@v3.1.11
-    #   with:
-    #     versionSpec: "0.18.x"
-
-    # - name: Create release with GitReleaseManager
-    #   uses: gittools/actions/gitreleasemanager/create@v3.1.11
-    #   with:
-    #     token: ${{secrets.GITHUB_TOKEN}}
-    #     owner: "ztepsic"
-    #     repository: "zed"
-    #     milestone: v${{needs.versioning.outputs.FullSemVer}}
-    #     name: v${{needs.versioning.outputs.FullSemVer}}
-    #     assets: |
-    #       ${{inputs.nuget-dir}}/*.nupkg
-
-    - name: Install conventional-changelog
-      run: npm install -g conventional-changelog-cli
-      shell: bash
-
-    - name: Generate Changelog
-      run: conventional-changelog -p conventionalcommits -o CHANGELOG.md
-      shell: bash
-
-    - name: Create Tag
-      run: |
-        git tag v${{inputs.full-sem-ver}}
-        git push origin v${{inputs.full-sem-ver}}
-      shell: bash
-
-    - name: Create GitHub Release
-      uses: softprops/action-gh-release@v2
+    - name: Setup Node.js
+      if: steps.check.outputs.skip != 'true'
+      uses: actions/setup-node@v7
       with:
-        token: ${{inputs.github-token}}
-        tag_name: v${{inputs.full-sem-ver}}
-        name: v${{inputs.full-sem-ver}}
-        body_path: CHANGELOG.md
-        draft: ${{inputs.draft}}
-        prerelease: false
-        files: |
-          ${{inputs.nuget-dir}}/*.nupkg
+        node-version: lts/*
+
+    # Notes for the commits since the previous v* tag. The context file supplies the
+    # version, because conventional-changelog would otherwise read it from package.json,
+    # and the repository, because it parses a remote such as zed.nhibernate.git as "zed".
+    # Written to the runner's temp folder: no CHANGELOG.md is committed, the
+    # GitHub Releases page is the changelog.
+    - name: Generate release notes
+      if: steps.check.outputs.skip != 'true'
+      shell: bash
+      env:
+        VERSION: ${{inputs.full-sem-ver}}
+      run: |
+        printf '{"version":"%s","host":"%s","owner":"%s","repository":"%s","repoUrl":"%s/%s"}\n' \
+          "$VERSION" "$GITHUB_SERVER_URL" "${GITHUB_REPOSITORY%%/*}" "${GITHUB_REPOSITORY#*/}" \
+          "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/context.json"
+        cat "$RUNNER_TEMP/context.json"
+        npx -y -p conventional-changelog@8 -p conventional-changelog-conventionalcommits@10 \
+          conventional-changelog -p conventionalcommits -t v \
+          -c "$RUNNER_TEMP/context.json" --stdout > "$RUNNER_TEMP/notes.md"
+        cat "$RUNNER_TEMP/notes.md"
+
+    # Creates the tag on exactly the commit that was built, and the release, in one step.
+    - name: Create tag and GitHub Release
+      if: steps.check.outputs.skip != 'true'
+      shell: bash
+      env:
+        VERSION: ${{inputs.full-sem-ver}}
+        NUGET_DIR: ${{inputs.nuget-dir}}
+        DRAFT: ${{inputs.draft}}
+        GH_TOKEN: ${{inputs.github-token}}
+      run: |
+        draft=()
+        if [ "$DRAFT" = "true" ]; then draft=(--draft); fi
+        gh release create "v$VERSION" "$NUGET_DIR"/*.nupkg \
+          --target "$GITHUB_SHA" \
+          --title "v$VERSION" \
+          --notes-file "$RUNNER_TEMP/notes.md" \
+          "${draft[@]}"
