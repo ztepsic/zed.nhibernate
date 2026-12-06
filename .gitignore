@@ -398,3 +398,6 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# graphify knowledge graph: regenerable output with machine-local paths
+graphify-out/
