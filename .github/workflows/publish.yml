@@ -23,11 +23,22 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: prod
+    permissions:
+      contents: read
+      id-token: write # lets NuGet/login request a GitHub OIDC token for Trusted Publishing
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag }}
+
+      # Trusted Publishing: exchange the OIDC token for a nuget.org API key valid for one hour.
+      # Needs a policy on nuget.org for this repository, workflow file publish.yml and environment prod.
+      - name: NuGet login
+        uses: NuGet/login@v1
+        id: nuget-login
+        with:
+          user: ${{vars.NUGET_USER}}
 
       - name: Publish NuGet
         uses: ./.github/actions/publish-nuget
@@ -36,4 +47,4 @@ jobs:
           tag: ${{ github.event.inputs.tag }}
           nuget-dir: ${{env.NUGET_DIR}}
           nuget-source: ${{vars.NUGET_SOURCE}}
-          nuget-apikey: ${{secrets.NUGET_APIKEY}}
+          nuget-apikey: ${{steps.nuget-login.outputs.NUGET_API_KEY}}
